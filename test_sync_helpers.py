@@ -1,0 +1,494 @@
+﻿import ast
+import logging
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import requests
+
+
+# Test configuration. No real credentials are loaded.
+ODOO_LOOKUP_MAX_ATTEMPTS = 4
+REQUEST_TIMEOUT_SECONDS = 30
+RETRY_BASE_DELAY_SECONDS = 1
+RETRY_MAX_DELAY_SECONDS = 30
+
+logger = logging.getLogger("sync_test")
+
+
+def load_production_helpers():
+    """Load selected real functions without executing the sync script."""
+    source_path = Path(__file__).with_name("sync_customers.py")
+    source = source_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(source_path))
+
+    wanted_functions = {
+        "post_odoo_search_with_retries",
+        "extract_odoo_error_message",
+        "classify_odoo_lookup_response",
+        "escape_ilike",
+        "find_uncertain_creation_match",
+        "update_baserow",
+        "email_match_has_same_name",
+    }
+
+    selected_nodes = []
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "OdooLookupError":
+            selected_nodes.append(node)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name)
+            and target.id == "EMAIL_NAME_MISMATCH_REASON"
+            for target in node.targets
+        ):
+            selected_nodes.append(node)
+        elif (
+            isinstance(node, ast.FunctionDef)
+            and node.name in wanted_functions
+        ):
+            selected_nodes.append(node)
+
+    found_functions = {
+        node.name
+        for node in selected_nodes
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    if found_functions != wanted_functions:
+        raise RuntimeError(
+            "Could not find all expected production functions: "
+            f"{sorted(wanted_functions - found_functions)}"
+        )
+
+    namespace = {
+        "requests": requests,
+        "time": time,
+        "logger": logger,
+        "ODOO_LOOKUP_MAX_ATTEMPTS": ODOO_LOOKUP_MAX_ATTEMPTS,
+        "REQUEST_TIMEOUT_SECONDS": REQUEST_TIMEOUT_SECONDS,
+        "RETRY_BASE_DELAY_SECONDS": RETRY_BASE_DELAY_SECONDS,
+        "RETRY_MAX_DELAY_SECONDS": RETRY_MAX_DELAY_SECONDS,
+        "ODOO_RPC_URL": "https://example.invalid/jsonrpc",
+        "TABLE_ID": "12345",
+        "baserow_headers": {"Authorization": "Token fake-test-token"},
+        "run_stats": {
+            "baserow_update_failures": 0,
+        },
+        "DRY_RUN": False,
+        "SimpleNamespace": SimpleNamespace,
+    }
+
+    isolated_module = ast.Module(
+        body=selected_nodes,
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(isolated_module)
+    exec(compile(isolated_module, str(source_path), "exec"), namespace)
+
+    return namespace
+
+
+HELPERS = load_production_helpers()
+OdooLookupError = HELPERS["OdooLookupError"]
+classify_odoo_lookup_response = HELPERS[
+    "classify_odoo_lookup_response"
+]
+post_odoo_search_with_retries = HELPERS[
+    "post_odoo_search_with_retries"
+]
+escape_ilike = HELPERS["escape_ilike"]
+update_baserow = HELPERS["update_baserow"]
+email_match_has_same_name = HELPERS["email_match_has_same_name"]
+find_uncertain_creation_match = HELPERS[
+    "find_uncertain_creation_match"
+]
+
+
+def fake_response(status_code=200, body=None):
+    response = Mock()
+    response.status_code = status_code
+    response.headers = {}
+    response.json.return_value = (
+        {"result": []} if body is None else body
+    )
+
+    if status_code >= 400:
+        response.raise_for_status.side_effect = (
+            requests.exceptions.HTTPError(
+                f"HTTP {status_code}"
+            )
+        )
+
+    return response
+
+
+class TestProductionHelpers(unittest.TestCase):
+
+    def test_lookup_success(self):
+        response = fake_response(
+            body={"jsonrpc": "2.0", "result": [12, 34]}
+        )
+
+        self.assertEqual(
+            classify_odoo_lookup_response(response, "test lookup"),
+            [12, 34],
+        )
+
+    def test_invalid_record_ids_are_rejected(self):
+        response = fake_response(
+            body={"jsonrpc": "2.0", "result": [0, "bad"]}
+        )
+
+        with self.assertRaises(OdooLookupError):
+            classify_odoo_lookup_response(response, "test lookup")
+
+    def test_odoo_json_rpc_error_is_rejected(self):
+        response = fake_response(
+            body={
+                "error": {
+                    "message": "Server error",
+                    "data": {"message": "Access denied"},
+                }
+            }
+        )
+
+        with self.assertRaisesRegex(
+            OdooLookupError, "Access denied"
+        ):
+            classify_odoo_lookup_response(response, "test lookup")
+
+    def test_escape_special_characters(self):
+        self.assertEqual(
+            escape_ilike("100%_Company"),
+            r"100\%\_Company",
+        )
+
+    @patch("time.sleep")
+    @patch("requests.post")
+    def test_timeout_retries_then_succeeds(
+        self, mock_post, mock_sleep
+    ):
+        response = fake_response(
+            body={"jsonrpc": "2.0", "result": [42]}
+        )
+        mock_post.side_effect = [
+            requests.exceptions.Timeout(),
+            response,
+        ]
+
+        result = post_odoo_search_with_retries(
+            {"test": True}, "unit test"
+        )
+
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(mock_post.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+
+    def test_multiple_email_matches_require_manual_review(self):
+        search = Mock(return_value=[101, 102])
+
+        with patch.dict(
+            HELPERS, {"search_odoo_customer_ids": search}
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "same@example.com", "Acme Ltd", 7
+            )
+
+        self.assertIsNone(customer_id)
+        self.assertIn("Manual review required", reason)
+        self.assertEqual(search.call_count, 1)
+
+    def test_name_match_with_both_emails_requires_manual_review(self):
+        search = Mock(side_effect=[[], [202]])
+        read_emails = Mock(
+            return_value={202: "different@example.com"}
+        )
+
+        with patch.dict(
+            HELPERS,
+            {
+                "search_odoo_customer_ids": search,
+                "read_odoo_customer_emails": read_emails,
+            },
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "source@example.com", "Acme Ltd", 8
+            )
+
+        self.assertIsNone(customer_id)
+        self.assertIn("both records have email addresses", reason)
+        read_emails.assert_called_once()
+
+    def test_unique_email_match_returns_existing_customer(self):
+        search = Mock(return_value=[303])
+
+        with patch.dict(
+            HELPERS, {"search_odoo_customer_ids": search}
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "acme@example.com", "Acme Ltd", 9
+            )
+
+        self.assertEqual(customer_id, 303)
+        self.assertIsNone(reason)
+        # Email search, then the email + company-name confirmation search.
+        self.assertEqual(search.call_count, 2)
+
+    def test_email_match_with_different_company_name_requires_review(self):
+        # Email matches partner 303, but the email + name search finds nothing.
+        search = Mock(side_effect=[[303], []])
+
+        with patch.dict(
+            HELPERS, {"search_odoo_customer_ids": search}
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "shared@example.com", "Other Company Ltd", 12
+            )
+
+        self.assertIsNone(customer_id)
+        self.assertIn("different company name", reason)
+        self.assertEqual(search.call_count, 2)
+
+    def test_email_name_check_searches_id_email_and_name(self):
+        search = Mock(return_value=[303])
+
+        with patch.dict(
+            HELPERS, {"search_odoo_customer_ids": search}
+        ):
+            self.assertTrue(
+                email_match_has_same_name(
+                    303, "acme@example.com", "Acme_Ltd", 9
+                )
+            )
+
+        domain = search.call_args.args[0]
+        self.assertIn(["id", "=", 303], domain)
+        self.assertIn(["email", "=ilike", "acme@example.com"], domain)
+        self.assertIn(["name", "=ilike", r"Acme\_Ltd"], domain)
+
+    def test_name_match_is_allowed_when_source_email_is_blank(self):
+        # Blank email skips the email search, so only the name search runs.
+        search = Mock(return_value=[404])
+        read_emails = Mock(
+            return_value={404: "existing@example.com"}
+        )
+
+        with patch.dict(
+            HELPERS,
+            {
+                "search_odoo_customer_ids": search,
+                "read_odoo_customer_emails": read_emails,
+            },
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "", "Acme Ltd", 10
+            )
+
+        self.assertEqual(customer_id, 404)
+        self.assertIsNone(reason)
+        self.assertEqual(search.call_count, 1)
+
+    def test_no_match_after_uncertain_creation_requires_review(self):
+        search = Mock(return_value=[])
+
+        with patch.dict(
+            HELPERS, {"search_odoo_customer_ids": search}
+        ):
+            customer_id, reason = find_uncertain_creation_match(
+                "new@example.com", "New Company", 11
+            )
+
+        self.assertIsNone(customer_id)
+        self.assertIn("Do not retry creation", reason)
+        self.assertEqual(search.call_count, 2)
+
+    @patch("requests.patch")
+    def test_baserow_update_success(self, mock_patch):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        mock_patch.return_value = response
+
+        result = update_baserow(123, {"Sync Status": "Synced"})
+
+        self.assertIs(result, response)
+        mock_patch.assert_called_once()
+        self.assertEqual(
+            HELPERS["run_stats"]["baserow_update_failures"], 0
+        )
+
+    @patch("requests.patch")
+    def test_baserow_update_http_failure(self, mock_patch):
+        response = Mock()
+        response.raise_for_status.side_effect = (
+            requests.exceptions.HTTPError("HTTP 500")
+        )
+        mock_patch.return_value = response
+
+        with patch.dict(
+            HELPERS,
+            {"run_stats": {"baserow_update_failures": 0}},
+        ):
+            result = update_baserow(123, {"Sync Status": "Failed"})
+
+            self.assertIsNone(result)
+            self.assertEqual(
+                HELPERS["run_stats"]["baserow_update_failures"], 1
+            )
+
+    @patch("requests.patch")
+    def test_baserow_update_timeout(self, mock_patch):
+        mock_patch.side_effect = requests.exceptions.Timeout(
+            "Simulated timeout"
+        )
+
+        with patch.dict(
+            HELPERS,
+            {"run_stats": {"baserow_update_failures": 0}},
+        ):
+            result = update_baserow(123, {"Sync Status": "Failed"})
+
+            self.assertIsNone(result)
+            self.assertEqual(
+                HELPERS["run_stats"]["baserow_update_failures"], 1
+            )
+
+    @patch("requests.patch")
+    def test_baserow_update_dry_run_makes_no_request(self, mock_patch):
+        with patch.dict(HELPERS, {"DRY_RUN": True}):
+            result = update_baserow(123, {"Sync Status": "Synced"})
+
+        mock_patch.assert_not_called()
+        self.assertEqual(result.status_code, "dry-run")
+
+
+def load_sync_module():
+    """Import the real script with logs sent to a temporary folder."""
+    import importlib.util
+    import os
+    import tempfile
+
+    source_path = Path(__file__).with_name("sync_customers.py")
+    log_dir = tempfile.mkdtemp(prefix="sync_test_logs_")
+
+    with patch.dict(os.environ, {"LOG_DIR": log_dir, "BASEROW_TABLE_ID": "12345"}):
+        spec = importlib.util.spec_from_file_location(
+            "sync_under_test", source_path
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    return module
+
+
+def baserow_row(row_id, company, status, sync_status=None):
+    return {
+        "id": row_id,
+        "field_11288947": company,
+        "field_11289050": {"value": status} if status else None,
+        "field_11289065": (
+            {"value": sync_status} if sync_status else None
+        ),
+        "field_11299714": "",
+    }
+
+
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "imports the full script, which needs Windows (msvcrt lock)"
+)
+class TestRowOrder(unittest.TestCase):
+    """Run main() offline to check which rows get written to Baserow."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Import once: each import opens another log file handle.
+        cls.sync = load_sync_module()
+
+    def run_main(self, rows):
+        sync = self.sync
+        auth = fake_response(body={"jsonrpc": "2.0", "result": 2})
+        page = fake_response(body={"results": rows, "next": None})
+
+        with patch.object(sync.requests, "post", return_value=auth), \
+                patch.object(sync.requests, "get", return_value=page), \
+                patch.object(sync.requests, "patch") as mock_patch, \
+                patch("builtins.print"):
+            exit_code = sync.main()
+
+        patched_rows = [
+            call.args[0].rstrip("/").rsplit("/", 1)[-1]
+            for call in mock_patch.call_args_list
+        ]
+        return exit_code, patched_rows, sync.run_stats
+
+    def test_blank_name_rows_that_are_skipped_are_not_written(self):
+        exit_code, patched_rows, stats = self.run_main([
+            baserow_row(1, "", "Pending"),
+            baserow_row(2, None, "Rejected"),
+            baserow_row(3, "", "Approved", sync_status="Synced"),
+        ])
+
+        self.assertEqual(patched_rows, [])
+        self.assertEqual(stats["not_approved"], 2)
+        self.assertEqual(stats["already_synced"], 1)
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(exit_code, 0)
+
+    def test_approved_blank_name_row_is_marked_failed(self):
+        exit_code, patched_rows, stats = self.run_main([
+            baserow_row(4, "  ", "Approved"),
+        ])
+
+        self.assertEqual(patched_rows, ["4"])
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(exit_code, 2)
+
+
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "imports the full script, which needs Windows (msvcrt lock)"
+)
+class TestFailureReporting(unittest.TestCase):
+    """A failed login must stop the run and say why."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sync = load_sync_module()
+
+    def run_login(self, body):
+        sync = self.sync
+        with patch.object(
+            sync.requests, "post", return_value=fake_response(body=body)
+        ), patch.object(sync.requests, "get") as mock_get, \
+                self.assertLogs(sync.logger, "ERROR") as logs:
+            exit_code = sync.main()
+
+        mock_get.assert_not_called()
+        self.assertEqual(exit_code, 1)
+        return "\n".join(logs.output)
+
+    def test_rejected_login_points_to_credentials(self):
+        output = self.run_login({"jsonrpc": "2.0", "result": False})
+        self.assertIn("ODOO_API_KEY", output)
+
+    def test_odoo_error_reason_is_logged(self):
+        output = self.run_login({
+            "jsonrpc": "2.0",
+            "error": {"data": {"message": "database does not exist"}},
+        })
+        self.assertIn("database does not exist", output)
+
+    def test_notification_problem_is_not_fatal(self):
+        sync = self.sync
+        with patch.object(
+            sync.subprocess, "run", side_effect=OSError("no powershell")
+        ), self.assertLogs(sync.logger, "WARNING"):
+            sync.notify_run_failed()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
