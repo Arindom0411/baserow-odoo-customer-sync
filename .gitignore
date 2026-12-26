@@ -1,0 +1,25 @@
+# Environment secrets
+.env
+.env.*
+
+# Allow the safe example configuration
+!.env.example
+
+# Logs
+logs/
+*.log
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Editor settings
+.vscode/
+
+# Single-instance lock file
+*.lock
+
