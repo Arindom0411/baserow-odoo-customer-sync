@@ -286,6 +286,7 @@ def classify_odoo_lookup_response(response, lookup_name):
 
 
 def find_odoo_id(model, field, value):
+    """Find a record by exact name, ignoring upper/lower case."""
 
     payload = {
         "jsonrpc": "2.0",
@@ -301,7 +302,7 @@ def find_odoo_id(model, field, value):
                 "search",
                 [
                     [
-                        [field, "=", value]
+                        [field, "=ilike", escape_ilike(str(value).strip())]
                     ]
                 ],
                 {
@@ -332,6 +333,7 @@ def find_odoo_id(model, field, value):
 
 
 def find_state_id(state_name, country_id):
+    """Find a state of one country by exact name, ignoring case."""
 
     payload = {
         "jsonrpc": "2.0",
@@ -347,7 +349,8 @@ def find_state_id(state_name, country_id):
                 "search",
                 [
                     [
-                        ["name", "=", state_name],
+                        ["name", "=ilike",
+                         escape_ilike(str(state_name).strip())],
                         ["country_id", "=", country_id]
                     ]
                 ],

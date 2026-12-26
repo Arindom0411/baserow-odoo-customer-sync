@@ -134,7 +134,7 @@ Rows are processed in this order; the first rule that applies wins.
    - Company name matches several contacts → *Manual review required*.
    - Matching ignores upper/lower case but is otherwise exact.
 6. **No match** → a new Odoo contact is created with name, email, phone, street, city, postal code, and country/state when given. It is requested as a company; on Odoo 20 it is created as an individual unless it has a VAT number (see *Known limitations*).
-   - Country and State must match the **Odoo name exactly** (e.g. `India`, `United States`). Otherwise the row is marked *Failed* and nothing is created.
+   - Country and State must match the **Odoo name** (e.g. `India`, `United States`). Upper/lower case does not matter, but spelling does. Otherwise the row is marked *Failed* and nothing is created.
 7. **Success** → Baserow gets the Odoo ID, Sync Status = *Synced*, Sync Error cleared.
 
 ### If Odoo stops responding while creating a customer
@@ -151,8 +151,8 @@ Read-only lookups (searches) are retried automatically with increasing delays on
 | Sync Error says | What to do |
 |---|---|
 | `Company Name is required.` | Fill in Company Name. Next run retries automatically. |
-| `Country 'X' was not found in Odoo.` | Use the country's exact Odoo name. Next run retries. |
-| `State 'X' was not found for country 'Y'.` | Use the exact Odoo state name for that country. |
+| `Country 'X' was not found in Odoo.` | Use the country's Odoo name, spelled the same way. Next run retries. |
+| `State 'X' was not found for country 'Y'.` | Use the Odoo state name for that country, spelled the same way. |
 | `Manual review required: multiple Odoo customers match …` | Merge or correct the duplicate contacts in Odoo, then **clear Sync Error**. |
 | `Manual review required: email matches an Odoo customer with a different company name` | Same company, different spelling → correct the name in Baserow or Odoo so they match. Different companies → give the row its own email. Then clear Sync Error. |
 | `Manual review required: company name matches … both records have email addresses` | Decide whether it is the same company. If yes, enter the Odoo ID and set Sync Status to *Synced*; if no, rename one. Then clear Sync Error. |
