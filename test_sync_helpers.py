@@ -317,6 +317,10 @@ class TestProductionHelpers(unittest.TestCase):
         self.assertIs(result, response)
         mock_patch.assert_called_once()
         self.assertEqual(
+            mock_patch.call_args.kwargs["params"],
+            {"user_field_names": "true"},
+        )
+        self.assertEqual(
             HELPERS["run_stats"]["baserow_update_failures"], 0
         )
 
@@ -384,15 +388,40 @@ def load_sync_module():
     return module
 
 
+def table_fields():
+    """Columns of a correctly set up table, with made-up IDs."""
+    options = {
+        "Status": ["Approved", "Pending"],
+        "Sync Status": ["Not Synced", "Synced", "Failed"],
+    }
+    names = [
+        "Company Name", "Email", "Phone", "Street", "City", "State",
+        "Postal Code", "Country", "Status", "Odoo ID", "Sync Status",
+        "Sync Error",
+    ]
+    return [
+        {
+            "id": number,
+            "name": name,
+            "type": "single_select" if name in options else "text",
+            "select_options": [
+                {"id": number * 100 + position, "value": value}
+                for position, value in enumerate(options.get(name, []))
+            ],
+        }
+        for number, name in enumerate(names, start=1)
+    ]
+
+
 def baserow_row(row_id, company, status, sync_status=None):
     return {
         "id": row_id,
-        "field_11288947": company,
-        "field_11289050": {"value": status} if status else None,
-        "field_11289065": (
+        "Company Name": company,
+        "Status": {"value": status} if status else None,
+        "Sync Status": (
             {"value": sync_status} if sync_status else None
         ),
-        "field_11299714": "",
+        "Sync Error": "",
     }
 
 
@@ -411,10 +440,13 @@ class TestRowOrder(unittest.TestCase):
     def run_main(self, rows):
         sync = self.sync
         auth = fake_response(body={"jsonrpc": "2.0", "result": 2})
+        fields = fake_response(body=table_fields())
         page = fake_response(body={"results": rows, "next": None})
 
         with patch.object(sync.requests, "post", return_value=auth), \
-                patch.object(sync.requests, "get", return_value=page), \
+                patch.object(
+                    sync.requests, "get", side_effect=[fields, page]
+                ), \
                 patch.object(sync.requests, "patch") as mock_patch, \
                 patch("builtins.print"):
             exit_code = sync.main()
@@ -422,6 +454,9 @@ class TestRowOrder(unittest.TestCase):
         patched_rows = [
             call.args[0].rstrip("/").rsplit("/", 1)[-1]
             for call in mock_patch.call_args_list
+        ]
+        self.patched_data = [
+            call.kwargs["json"] for call in mock_patch.call_args_list
         ]
         return exit_code, patched_rows, sync.run_stats
 
@@ -444,6 +479,11 @@ class TestRowOrder(unittest.TestCase):
         ])
 
         self.assertEqual(patched_rows, ["4"])
+        # 1102 is the made-up ID of "Failed" in table_fields().
+        self.assertEqual(self.patched_data, [{
+            "Sync Status": 1102,
+            "Sync Error": "Company Name is required.",
+        }])
         self.assertEqual(stats["failed"], 1)
         self.assertEqual(exit_code, 2)
 
@@ -488,6 +528,54 @@ class TestFailureReporting(unittest.TestCase):
             sync.subprocess, "run", side_effect=OSError("no powershell")
         ), self.assertLogs(sync.logger, "WARNING"):
             sync.notify_run_failed()
+
+
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "imports the full script, which needs Windows (msvcrt lock)"
+)
+class TestTableSetup(unittest.TestCase):
+    """A table that does not fit must stop the run with a clear message."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sync = load_sync_module()
+
+    def test_correct_table_has_no_problems(self):
+        self.assertEqual(self.sync.find_table_problems(table_fields()), [])
+
+    def test_missing_option_and_wrong_type_are_reported(self):
+        fields = table_fields()
+        for field in fields:
+            if field["name"] == "Status":
+                field["type"] = "text"
+            if field["name"] == "Sync Status":
+                field["select_options"].pop()
+
+        self.assertEqual(self.sync.find_table_problems(fields), [
+            "column 'Status' must be a single select",
+            "column 'Sync Status' has no option 'Failed'",
+        ])
+
+    def test_missing_column_stops_run_before_reading_rows(self):
+        sync = self.sync
+        fields = [f for f in table_fields() if f["name"] != "Status"]
+        auth = fake_response(body={"jsonrpc": "2.0", "result": 2})
+
+        with patch.object(sync.requests, "post", return_value=auth), \
+                patch.object(
+                    sync.requests, "get",
+                    return_value=fake_response(body=fields)
+                ) as mock_get, \
+                patch.object(sync.requests, "patch") as mock_patch, \
+                patch("builtins.print"), \
+                self.assertLogs(sync.logger, "ERROR") as logs:
+            exit_code = sync.main()
+
+        self.assertEqual(exit_code, 1)
+        mock_get.assert_called_once()
+        mock_patch.assert_not_called()
+        self.assertIn("column 'Status' is missing", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

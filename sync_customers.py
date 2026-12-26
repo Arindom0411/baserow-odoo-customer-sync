@@ -90,7 +90,34 @@ EXIT_ROWS_NEED_ATTENTION = 2
 BASEROW_URL = (
     f"https://api.baserow.io/api/database/rows/table/{TABLE_ID}/"
 )
+BASEROW_FIELDS_URL = (
+    f"https://api.baserow.io/api/database/fields/table/{TABLE_ID}/"
+)
 ODOO_RPC_URL = f"{ODOO_URL}/jsonrpc"
+
+# Columns the Baserow table must have. Names must match exactly.
+REQUIRED_COLUMNS = (
+    "Company Name",
+    "Email",
+    "Phone",
+    "Street",
+    "City",
+    "State",
+    "Postal Code",
+    "Country",
+    "Status",
+    "Odoo ID",
+    "Sync Status",
+    "Sync Error",
+)
+# Options the script relies on in the single select columns.
+REQUIRED_OPTIONS = {
+    "Status": ("Approved",),
+    "Sync Status": ("Synced", "Failed"),
+}
+
+# Option name -> option ID, read from the table at the start of each run.
+sync_status_option_ids = {}
 
 baserow_headers = {
     "Authorization": f"Token {BASEROW_TOKEN}",
@@ -557,6 +584,84 @@ def read_odoo_customer_emails(customer_ids, operation_name, row_id):
     return emails_by_id
 
 
+def find_table_problems(fields):
+    """
+    Compare the table's columns with what the script needs.
+    Return a list of readable problems; empty means the table is usable.
+    """
+    fields_by_name = {field["name"]: field for field in fields}
+    problems = []
+
+    for column in REQUIRED_COLUMNS:
+        field = fields_by_name.get(column)
+
+        if field is None:
+            problems.append(f"column '{column}' is missing")
+            continue
+
+        if column not in REQUIRED_OPTIONS:
+            continue
+
+        if field.get("type") != "single_select":
+            problems.append(f"column '{column}' must be a single select")
+            continue
+
+        option_names = {
+            option["value"] for option in field.get("select_options") or []
+        }
+        for option in REQUIRED_OPTIONS[column]:
+            if option not in option_names:
+                problems.append(
+                    f"column '{column}' has no option '{option}'"
+                )
+
+    return problems
+
+
+def load_table_setup():
+    """
+    Check the Baserow table and read the Sync Status option IDs.
+    Return True if the run can continue.
+    """
+    try:
+        response = requests.get(
+            BASEROW_FIELDS_URL,
+            headers=baserow_headers,
+            timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        fields = response.json()
+        problems = find_table_problems(fields)
+
+    except requests.exceptions.RequestException as e:
+        logger.exception(f"Baserow request failed for table columns: {e}")
+        return False
+
+    except (ValueError, KeyError, TypeError) as e:
+        logger.exception(f"Invalid Baserow column response: {e}")
+        return False
+
+    if problems:
+        message = (
+            "The Baserow table is not set up correctly: "
+            f"{'; '.join(problems)}. "
+            "Names must match exactly; see Setup in README.md."
+        )
+        logger.error(message)
+        print(message)
+        return False
+
+    for field in fields:
+        if field["name"] == "Sync Status":
+            sync_status_option_ids.clear()
+            sync_status_option_ids.update(
+                (option["value"], option["id"])
+                for option in field["select_options"]
+            )
+
+    return True
+
+
 def update_baserow(row_id, data):
 
     update_url = (
@@ -575,6 +680,7 @@ def update_baserow(row_id, data):
         response = requests.patch(
             update_url,
             headers=baserow_headers,
+            params={"user_field_names": "true"},
             json=data,
             timeout=REQUEST_TIMEOUT_SECONDS
         )
@@ -687,6 +793,9 @@ def main():
 
     logger.info("Odoo authentication successful.")
 
+    if not load_table_setup():
+        return EXIT_RUN_FAILED
+
     # GET BASEROW RECORDS
     # =========================
 
@@ -700,7 +809,11 @@ def main():
             response = requests.get(
                 BASEROW_URL,
                 headers=baserow_headers,
-                params={"page": page, "size": BASEROW_PAGE_SIZE},
+                params={
+                    "page": page,
+                    "size": BASEROW_PAGE_SIZE,
+                    "user_field_names": "true",
+                },
                 timeout=REQUEST_TIMEOUT_SECONDS
             )
 
@@ -776,7 +889,7 @@ def main():
 
             row_id = customer["id"]
 
-            company_name = customer.get("field_11288947")
+            company_name = customer.get("Company Name")
             # Used in skip messages, where Company Name may still be blank.
             row_label = (
                 company_name
@@ -784,19 +897,18 @@ def main():
                 else f"row {row_id}"
             )
 
-            contact_name = customer.get("field_11288948")
-            email = customer.get("field_11288949")
-            phone = customer.get("field_11289041")
-            street = customer.get("field_11299280")
-            city = customer.get("field_11299287")
-            state = customer.get("field_11299288")
-            postal_code = customer.get("field_11299289")
-            country = customer.get("field_11299292")
+            email = customer.get("Email")
+            phone = customer.get("Phone")
+            street = customer.get("Street")
+            city = customer.get("City")
+            state = customer.get("State")
+            postal_code = customer.get("Postal Code")
+            country = customer.get("Country")
 
-            status = customer.get("field_11289050")
-            odoo_id = customer.get("field_11289059")
-            sync_status = customer.get("field_11289065")
-            sync_error = customer.get("field_11299714")
+            status = customer.get("Status")
+            odoo_id = customer.get("Odoo ID")
+            sync_status = customer.get("Sync Status")
+            sync_error = customer.get("Sync Error")
 
 
             # =========================
@@ -869,8 +981,8 @@ def main():
                 update_response = update_baserow(
                     row_id,
                     {
-                        "field_11289065": 8063818,
-                        "field_11299714": error_message
+                        "Sync Status": sync_status_option_ids["Failed"],
+                        "Sync Error": error_message
                     }
                 )
 
@@ -919,8 +1031,8 @@ def main():
                         update_response = update_baserow(
                             row_id,
                             {
-                                "field_11289065": 8063818,
-                                "field_11299714": error_message
+                                "Sync Status": sync_status_option_ids["Failed"],
+                                "Sync Error": error_message
                             }
                         )
                         if update_response is None:
@@ -940,8 +1052,8 @@ def main():
                             update_response = update_baserow(
                                 row_id,
                                 {
-                                    "field_11289065": 8063818,
-                                    "field_11299714": error_message
+                                    "Sync Status": sync_status_option_ids["Failed"],
+                                    "Sync Error": error_message
                                 }
                             )
                             if update_response is None:
@@ -978,8 +1090,8 @@ def main():
                         update_response = update_baserow(
                             row_id,
                             {
-                                "field_11289065": 8063818,
-                                "field_11299714": error_message
+                                "Sync Status": sync_status_option_ids["Failed"],
+                                "Sync Error": error_message
                             }
                         )
                         if update_response is None:
@@ -1012,8 +1124,8 @@ def main():
                             update_response = update_baserow(
                                 row_id,
                                 {
-                                    "field_11289065": 8063818,
-                                    "field_11299714": error_message
+                                    "Sync Status": sync_status_option_ids["Failed"],
+                                    "Sync Error": error_message
                                 }
                             )
                             if update_response is None:
@@ -1032,8 +1144,8 @@ def main():
                 update_response = update_baserow(
                     row_id,
                     {
-                        "field_11289065": 8063818,
-                        "field_11299714": error_message
+                        "Sync Status": sync_status_option_ids["Failed"],
+                        "Sync Error": error_message
                     }
                 )
                 if update_response is None:
@@ -1086,8 +1198,8 @@ def main():
                         update_response = update_baserow(
                             row_id,
                             {
-                                "field_11289065": 8063818,
-                                "field_11299714": error_message
+                                "Sync Status": sync_status_option_ids["Failed"],
+                                "Sync Error": error_message
                             }
                         )
 
@@ -1113,8 +1225,8 @@ def main():
                     update_response = update_baserow(
                         row_id,
                         {
-                            "field_11289065": 8063818,
-                            "field_11299714": error_message
+                            "Sync Status": sync_status_option_ids["Failed"],
+                            "Sync Error": error_message
                         }
                     )
 
@@ -1150,8 +1262,8 @@ def main():
                         update_response = update_baserow(
                             row_id,
                             {
-                                "field_11289065": 8063818,
-                                "field_11299714": error_message
+                                "Sync Status": sync_status_option_ids["Failed"],
+                                "Sync Error": error_message
                             }
                         )
 
@@ -1178,8 +1290,8 @@ def main():
                     update_response = update_baserow(
                         row_id,
                         {
-                            "field_11289065": 8063818,
-                            "field_11299714": error_message
+                            "Sync Status": sync_status_option_ids["Failed"],
+                            "Sync Error": error_message
                         }
                     )
 
@@ -1301,8 +1413,8 @@ def main():
                         update_response = update_baserow(
                             row_id,
                             {
-                                "field_11289065": 8063818,
-                                "field_11299714": review_reason
+                                "Sync Status": sync_status_option_ids["Failed"],
+                                "Sync Error": review_reason
                             }
                         )
 
@@ -1327,8 +1439,8 @@ def main():
                     update_response = update_baserow(
                         row_id,
                         {
-                            "field_11289065": 8063818,
-                            "field_11299714": error_message
+                            "Sync Status": sync_status_option_ids["Failed"],
+                            "Sync Error": error_message
                         }
                     )
 
@@ -1368,9 +1480,9 @@ def main():
             # =========================
 
             update_data = {
-                "field_11289059": odoo_customer_id,
-                "field_11289065": 8063816,
-                "field_11299714": ""
+                "Odoo ID": odoo_customer_id,
+                "Sync Status": sync_status_option_ids["Synced"],
+                "Sync Error": ""
             }
 
             update_response = update_baserow(
@@ -1402,8 +1514,8 @@ def main():
                 update_response = update_baserow(
                     row_id,
                     {
-                        "field_11289065": 8063818,
-                        "field_11299714": error_message
+                        "Sync Status": sync_status_option_ids["Failed"],
+                        "Sync Error": error_message
                     }
                 )
                 if update_response is None:
