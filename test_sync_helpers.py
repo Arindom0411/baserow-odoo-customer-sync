@@ -534,6 +534,40 @@ class TestFailureReporting(unittest.TestCase):
     sys.platform == "win32",
     "imports the full script, which needs Windows (msvcrt lock)"
 )
+class TestCountryAndStateLookup(unittest.TestCase):
+    """Names are matched exactly, except for upper/lower case."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sync = load_sync_module()
+        cls.sync.uid = 2
+
+    def domain_of(self, lookup, *args):
+        response = fake_response(body={"jsonrpc": "2.0", "result": [7]})
+        with patch.object(
+            self.sync.requests, "post", return_value=response
+        ) as mock_post:
+            self.assertEqual(lookup(*args), 7)
+        return mock_post.call_args.kwargs["json"]["params"]["args"][5][0]
+
+    def test_country_ignores_case_but_not_wildcards(self):
+        domain = self.domain_of(
+            self.sync.find_odoo_id, "res.country", "name", " ind%a "
+        )
+        self.assertEqual(domain, [["name", "=ilike", "ind\\%a"]])
+
+    def test_state_ignores_case_within_its_country(self):
+        domain = self.domain_of(self.sync.find_state_id, "West bengal", 104)
+        self.assertEqual(domain, [
+            ["name", "=ilike", "West bengal"],
+            ["country_id", "=", 104],
+        ])
+
+
+@unittest.skipUnless(
+    sys.platform == "win32",
+    "imports the full script, which needs Windows (msvcrt lock)"
+)
 class TestTableSetup(unittest.TestCase):
     """A table that does not fit must stop the run with a clear message."""
 
