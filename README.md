@@ -39,7 +39,30 @@ flowchart LR
 
 ## Setup
 
-Open PowerShell in this folder:
+### 1. Prepare the Baserow table
+
+Create a table with these columns. Names must match exactly, including capitals. Extra columns are ignored.
+
+| Column | Type |
+|---|---|
+| Company Name | Single line text |
+| Email | Email |
+| Phone | Single line text |
+| Street | Long text |
+| City | Single line text |
+| State | Single line text |
+| Postal Code | Single line text |
+| Country | Single line text |
+| Status | Single select with the option `Approved` (add others, such as `Pending`, as you like) |
+| Odoo ID | Number |
+| Sync Status | Single select with the options `Synced` and `Failed` |
+| Sync Error | Long text |
+
+Every run checks the table first. If a column or option is missing, it stops, says which one, and changes nothing.
+
+### 2. Install and configure
+
+Download the project, then open PowerShell in its folder:
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -170,7 +193,7 @@ Task Scheduler shows these as **Last Run Result**:
 |---|---|
 | `0` (0x0) | Run completed, every processed row succeeded. |
 | `2` (0x2) | Run completed, but at least one row failed or needs manual review — check Baserow. |
-| `1` (0x1) | Run did not complete (Odoo login failed, Baserow unreachable, lock held, or unexpected error) — check the log. |
+| `1` (0x1) | Run did not complete (Odoo login failed, Baserow unreachable, table not set up correctly, lock held, or unexpected error) — check the log. |
 
 ## Logs
 
@@ -187,36 +210,13 @@ The log contains company names and email addresses — treat it as business data
 | Exit 1, "Baserow request failed … 404" | Wrong `BASEROW_TABLE_ID`. |
 | "Cannot acquire lock" | Another sync is still running. Wait, or check Task Manager for a stuck `python.exe`. |
 | "Cannot open lock file" | No write permission to the script folder. |
-| Every row fails with a field error | The Baserow table's fields differ from this setup — see *Adapting to another table*. |
+| Exit 1, "The Baserow table is not set up correctly" | A column or option is missing, renamed or of the wrong type. The message names it; see *Prepare the Baserow table*. |
 | No log file appears | The task's working folder is wrong, or `LOG_DIR` points elsewhere. |
-
-## Adapting to another table
-
-The field and option IDs below belong to the demo table this was built on. Replace them with your own.
-
-The script refers to Baserow fields by their **internal field IDs**, not their names, so renaming a column is safe but a new or copied table needs new IDs. To get them, open `https://api.baserow.io/api/database/fields/table/<TABLE_ID>/` with header `Authorization: Token <BASEROW_TOKEN>`, then update the IDs in `sync_customers.py`.
-
-| Baserow field | Type | Field ID |
-|---|---|---|
-| Company Name | text | `field_11288947` |
-| Contact Name | text | `field_11288948` (read, not sent to Odoo) |
-| Email | email | `field_11288949` |
-| Phone | text | `field_11289041` |
-| Status | single select (`Approved` / `Rejected` / `Pending`) | `field_11289050` |
-| Odoo ID | number | `field_11289059` |
-| Sync Status | single select | `field_11289065` |
-| Street | long text | `field_11299280` |
-| City | text | `field_11299287` |
-| State | text | `field_11299288` |
-| Postal Code | text | `field_11299289` |
-| Country | text | `field_11299292` |
-| Sync Error | long text | `field_11299714` |
-
-Sync Status option IDs (also table-specific): **Synced** `8063816`, **Failed** `8063818`, Not Synced `8063817`.
 
 ## Known limitations
 
 - **One-way and create-only.** Changes made in Baserow after a row is *Synced* are not copied to Odoo, and existing Odoo customers are never modified. Deleting a row in Baserow does not touch Odoo.
-- **Contact Name is not sent to Odoo.** Only the company record is created.
+- **Contact people are not synced.** Only the customer record is created.
+- **Baserow cloud only.** The script uses `api.baserow.io`, not self-hosted Baserow.
 - **Company vs. individual on Odoo 20:** the script asks Odoo to create each customer as a company (`is_company = True`). Older Odoo versions honour this. In Odoo 20, *Is a Company* is read-only and is set automatically from the **Tax ID (VAT)**: a contact with a VAT number is a company, one without is an individual. The Baserow table has no VAT field, so on Odoo 20 customers are created as individuals. Adding a VAT number to the contact in Odoo makes it a company.
 - Windows only (because of the lock file).
