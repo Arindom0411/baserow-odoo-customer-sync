@@ -95,7 +95,7 @@ BASEROW_FIELDS_URL = (
 )
 ODOO_RPC_URL = f"{ODOO_URL}/jsonrpc"
 
-# Columns the Baserow table must have. Names must match exactly.
+# Columns the Baserow table must have. Upper/lower case does not matter.
 REQUIRED_COLUMNS = (
     "Company Name",
     "Email",
@@ -118,6 +118,11 @@ REQUIRED_OPTIONS = {
 
 # Option name -> option ID, read from the table at the start of each run.
 sync_status_option_ids = {}
+
+# Names used in this script -> names as spelled in the Baserow table.
+# Filled at the start of each run, e.g. {"Odoo ID": "Odoo Id"}.
+column_names = {}
+option_names = {}
 
 baserow_headers = {
     "Authorization": f"Token {BASEROW_TOKEN}",
@@ -587,6 +592,40 @@ def read_odoo_customer_emails(customer_ids, operation_name, row_id):
     return emails_by_id
 
 
+def find_matching_names(wanted, names):
+    """
+    Find a name, ignoring upper/lower case and extra spaces.
+    An identical name always wins. Several results mean it is ambiguous.
+    """
+    if wanted in names:
+        return [wanted]
+
+    def simplify(name):
+        return " ".join(str(name).split()).casefold()
+
+    return [name for name in names if simplify(name) == simplify(wanted)]
+
+
+def use_script_names(row):
+    """Return a Baserow row with the column and option names used here."""
+    if not isinstance(row, dict):
+        return row
+
+    renamed = dict(row)
+    for column, actual_column in column_names.items():
+        value = row.get(actual_column)
+
+        if isinstance(value, dict):
+            for option, actual_option in option_names.get(column, {}).items():
+                if value.get("value") == actual_option:
+                    value = {**value, "value": option}
+                    break
+
+        renamed[column] = value
+
+    return renamed
+
+
 def find_table_problems(fields):
     """
     Compare the table's columns with what the script needs.
@@ -596,11 +635,19 @@ def find_table_problems(fields):
     problems = []
 
     for column in REQUIRED_COLUMNS:
-        field = fields_by_name.get(column)
+        matches = find_matching_names(column, list(fields_by_name))
 
-        if field is None:
+        if not matches:
             problems.append(f"column '{column}' is missing")
             continue
+
+        if len(matches) > 1:
+            problems.append(
+                f"several columns match '{column}': {', '.join(matches)}"
+            )
+            continue
+
+        field = fields_by_name[matches[0]]
 
         if column not in REQUIRED_OPTIONS:
             continue
@@ -609,13 +656,20 @@ def find_table_problems(fields):
             problems.append(f"column '{column}' must be a single select")
             continue
 
-        option_names = {
+        available = {
             option["value"] for option in field.get("select_options") or []
         }
         for option in REQUIRED_OPTIONS[column]:
-            if option not in option_names:
+            matches = find_matching_names(option, available)
+
+            if not matches:
                 problems.append(
                     f"column '{column}' has no option '{option}'"
+                )
+            elif len(matches) > 1:
+                problems.append(
+                    f"column '{column}' has several options matching "
+                    f"'{option}': {', '.join(sorted(matches))}"
                 )
 
     return problems
@@ -623,7 +677,8 @@ def find_table_problems(fields):
 
 def load_table_setup():
     """
-    Check the Baserow table and read the Sync Status option IDs.
+    Check the Baserow table, then read its column names, option names
+    and Sync Status option IDs.
     Return True if the run can continue.
     """
     try:
@@ -648,18 +703,37 @@ def load_table_setup():
         message = (
             "The Baserow table is not set up correctly: "
             f"{'; '.join(problems)}. "
-            "Names must match exactly; see Setup in README.md."
+            "Check the spelling (upper/lower case does not matter); "
+            "see Setup in README.md."
         )
         logger.error(message)
         print(message)
         return False
 
-    for field in fields:
-        if field["name"] == "Sync Status":
-            sync_status_option_ids.clear()
+    fields_by_name = {field["name"]: field for field in fields}
+
+    column_names.clear()
+    for column in REQUIRED_COLUMNS:
+        column_names[column] = find_matching_names(
+            column, list(fields_by_name)
+        )[0]
+
+    option_names.clear()
+    sync_status_option_ids.clear()
+    for column, required_options in REQUIRED_OPTIONS.items():
+        ids_by_option = {
+            option["value"]: option["id"]
+            for option in fields_by_name[column_names[column]]["select_options"]
+        }
+        option_names[column] = {
+            option: find_matching_names(option, ids_by_option)[0]
+            for option in required_options
+        }
+
+        if column == "Sync Status":
             sync_status_option_ids.update(
-                (option["value"], option["id"])
-                for option in field["select_options"]
+                (option, ids_by_option[actual_option])
+                for option, actual_option in option_names[column].items()
             )
 
     return True
@@ -671,6 +745,9 @@ def update_baserow(row_id, data):
         f"https://api.baserow.io/api/database/"
         f"rows/table/{TABLE_ID}/{row_id}/"
     )
+
+    # Baserow needs the column names as they are spelled in the table.
+    data = {column_names.get(name, name): value for name, value in data.items()}
 
     if DRY_RUN:
         logger.info(
@@ -846,7 +923,7 @@ def main():
             )
             return EXIT_RUN_FAILED
 
-        baserow_rows.extend(data["results"])
+        baserow_rows.extend(use_script_names(row) for row in data["results"])
 
         if not data.get("next"):
             break
