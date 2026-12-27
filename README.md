@@ -41,7 +41,7 @@ flowchart LR
 
 ### 1. Prepare the Baserow table
 
-Create a table with these columns. Names must match exactly, including capitals. Extra columns are ignored.
+Create a table with these columns. Upper/lower case and extra spaces do not matter (`Odoo Id` works for `Odoo ID`), but the spelling must match. The same applies to the options. Extra columns are ignored.
 
 | Column | Type |
 |---|---|
