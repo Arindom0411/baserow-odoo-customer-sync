@@ -79,6 +79,7 @@ def load_production_helpers():
             "baserow_update_failures": 0,
         },
         "DRY_RUN": False,
+        "column_names": {},
         "SimpleNamespace": SimpleNamespace,
     }
 
@@ -590,6 +591,62 @@ class TestTableSetup(unittest.TestCase):
             "column 'Status' must be a single select",
             "column 'Sync Status' has no option 'Failed'",
         ])
+
+    def test_two_columns_differing_only_by_case_are_reported(self):
+        fields = table_fields()
+        for field in fields:
+            if field["name"] == "Email":
+                field["name"] = "EMAIL"
+        fields.append({"id": 99, "name": "email", "type": "text"})
+
+        self.assertEqual(
+            self.sync.find_table_problems(fields),
+            ["several columns match 'Email': EMAIL, email"],
+        )
+
+    def test_identical_name_wins_over_different_case(self):
+        fields = table_fields()
+        fields.append({"id": 99, "name": "email", "type": "text"})
+        self.assertEqual(self.sync.find_table_problems(fields), [])
+
+    def test_different_case_is_read_and_written_with_table_names(self):
+        sync = self.sync
+        fields = table_fields()
+        for field in fields:
+            field["name"] = field["name"].lower()
+            for option in field["select_options"]:
+                option["value"] = option["value"].upper()
+
+        rows = [
+            {"id": 1, "company name": "Done", "status": {"value": "APPROVED"},
+             "sync status": {"value": "SYNCED"}, "sync error": ""},
+            {"id": 2, "company name": "New", "status": {"value": "APPROVED"},
+             "sync status": None, "sync error": ""},
+        ]
+        posts = [
+            fake_response(body={"result": 2}),   # login
+            fake_response(body={"result": []}),  # name search: no match
+            fake_response(body={"result": 55}),  # create
+        ]
+        gets = [
+            fake_response(body=fields),
+            fake_response(body={"results": rows, "next": None}),
+        ]
+
+        with patch.object(sync.requests, "post", side_effect=posts), \
+                patch.object(sync.requests, "get", side_effect=gets), \
+                patch.object(sync.requests, "patch") as mock_patch, \
+                patch("builtins.print"):
+            exit_code = sync.main()
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(sync.run_stats["already_synced"], 1)
+        self.assertEqual(sync.run_stats["created"], 1)
+        # 1101 is the made-up ID of "Synced" in table_fields().
+        mock_patch.assert_called_once()
+        self.assertEqual(mock_patch.call_args.kwargs["json"], {
+            "odoo id": 55, "sync status": 1101, "sync error": "",
+        })
 
     def test_missing_column_stops_run_before_reading_rows(self):
         sync = self.sync
